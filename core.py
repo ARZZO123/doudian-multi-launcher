@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 DEFAULT_APP_DIR = r"D:\抖店工作台"
 CONFIG_FILENAME = "instances.json"
 
@@ -209,42 +209,49 @@ class MultiInstanceManager:
     def running_count(self) -> int:
         return sum(1 for inst in self.instances if self.is_running(inst.id))
 
-    USER_SHELL_FOLDERS = ("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music")
+    USER_SHELL_FOLDERS = ("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "Links")
+
+    def _create_junction(self, link_path: Path, target: Path) -> None:
+        if not target.is_dir():
+            return
+        if link_path.exists() or link_path.is_symlink():
+            return
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
 
     def _link_user_shell_folders(self, root: Path) -> None:
         """
-        将分身 USERPROFILE 下的常见用户文件夹（桌面/文档/下载/图片等）通过目录联接(Junction)
-        映射到真实用户目录，避免上传文件弹窗报“Desktop 不可用”，同时保持 AppData/UserData 完全隔离。
+        将分身 USERPROFILE 下的常见用户文件夹（桌面/文档/下载/图片/快速访问等）以及
+        AppData\\Roaming\\Microsoft\\Windows\\Network Shortcuts（网络位置，如共享文件夹）
+        通过目录联接(Junction)映射到真实用户目录，同时保持抖店自身数据完全隔离。
         """
         if os.name != "nt":
             return
         real_profile = Path(os.environ.get("USERPROFILE", "")).resolve()
-        if not real_profile.is_dir():
-            return
-        for folder in self.USER_SHELL_FOLDERS:
-            target = real_profile / folder
-            link_path = root / folder
-            if not target.is_dir():
-                continue
-            if link_path.exists() or link_path.is_symlink():
-                continue
-            # mklink /J 无需管理员权限
-            subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(link_path), str(target)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+        if real_profile.is_dir():
+            for folder in self.USER_SHELL_FOLDERS:
+                self._create_junction(root / folder, real_profile / folder)
+
+        real_appdata = Path(os.environ.get("APPDATA", "")).resolve()
+        if real_appdata.is_dir():
+            real_net_shortcuts = real_appdata / "Microsoft" / "Windows" / "Network Shortcuts"
+            iso_net_shortcuts = root / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Network Shortcuts"
+            self._create_junction(iso_net_shortcuts, real_net_shortcuts)
 
     def _unlink_user_shell_folders(self, root: Path) -> None:
-        """清理分身目录前，先显式移除目录联接点本身，确保绝对不会触碰用户真实目录中的文件。"""
+        """清理分身目录前，先显式移除所有目录联接点本身，确保绝对不会触碰用户真实目录中的文件。"""
         if os.name != "nt":
             return
-        for folder in self.USER_SHELL_FOLDERS:
-            link_path = root / folder
+        links = [root / folder for folder in self.USER_SHELL_FOLDERS]
+        links.append(root / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Network Shortcuts")
+        for link_path in links:
             if link_path.exists() or link_path.is_symlink():
                 try:
-                    # 对 Windows Junction，os.rmdir 仅移除联接点本身，不会删除目标目录内容
                     os.rmdir(link_path)
                 except OSError:
                     pass
