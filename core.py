@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 DEFAULT_APP_DIR = r"D:\抖店工作台"
 CONFIG_FILENAME = "instances.json"
 
@@ -187,6 +187,7 @@ class MultiInstanceManager:
         if inst and delete_data:
             data_root = inst.resolved_data_root(self.data_base_dir)
             if data_root.exists():
+                self._unlink_user_shell_folders(data_root)
                 shutil.rmtree(data_root, ignore_errors=True)
         self.instances = [i for i in self.instances if i.id != inst_id]
         self.save_config()
@@ -208,6 +209,46 @@ class MultiInstanceManager:
     def running_count(self) -> int:
         return sum(1 for inst in self.instances if self.is_running(inst.id))
 
+    USER_SHELL_FOLDERS = ("Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music")
+
+    def _link_user_shell_folders(self, root: Path) -> None:
+        """
+        将分身 USERPROFILE 下的常见用户文件夹（桌面/文档/下载/图片等）通过目录联接(Junction)
+        映射到真实用户目录，避免上传文件弹窗报“Desktop 不可用”，同时保持 AppData/UserData 完全隔离。
+        """
+        if os.name != "nt":
+            return
+        real_profile = Path(os.environ.get("USERPROFILE", "")).resolve()
+        if not real_profile.is_dir():
+            return
+        for folder in self.USER_SHELL_FOLDERS:
+            target = real_profile / folder
+            link_path = root / folder
+            if not target.is_dir():
+                continue
+            if link_path.exists() or link_path.is_symlink():
+                continue
+            # mklink /J 无需管理员权限
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_path), str(target)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+
+    def _unlink_user_shell_folders(self, root: Path) -> None:
+        """清理分身目录前，先显式移除目录联接点本身，确保绝对不会触碰用户真实目录中的文件。"""
+        if os.name != "nt":
+            return
+        for folder in self.USER_SHELL_FOLDERS:
+            link_path = root / folder
+            if link_path.exists() or link_path.is_symlink():
+                try:
+                    # 对 Windows Junction，os.rmdir 仅移除联接点本身，不会删除目标目录内容
+                    os.rmdir(link_path)
+                except OSError:
+                    pass
+
     def prepare_isolated_dirs(self, inst: InstanceConfig) -> Dict[str, Path]:
         root = inst.resolved_data_root(self.data_base_dir)
         paths = {
@@ -219,6 +260,7 @@ class MultiInstanceManager:
         }
         for p in paths.values():
             p.mkdir(parents=True, exist_ok=True)
+        self._link_user_shell_folders(root)
         return paths
 
     def launch_instance(self, inst_id: str) -> int:
@@ -300,5 +342,6 @@ class MultiInstanceManager:
             return
         data_root = inst.resolved_data_root(self.data_base_dir)
         if data_root.exists():
+            self._unlink_user_shell_folders(data_root)
             shutil.rmtree(data_root, ignore_errors=True)
         self.prepare_isolated_dirs(inst)
